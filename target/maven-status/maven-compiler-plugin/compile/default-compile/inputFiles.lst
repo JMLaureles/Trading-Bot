@@ -1,0 +1,11 @@
+C:\Users\Asus\Desktop\TradingBot\src\main\java\com\coinsbot\config\BotConfig.java
+C:\Users\Asus\Desktop\TradingBot\src\main\java\com\coinsbot\execution\SimulationTracker.java
+C:\Users\Asus\Desktop\TradingBot\src\main\java\com\coinsbot\execution\TradeExecutor.java
+C:\Users\Asus\Desktop\TradingBot\src\main\java\com\coinsbot\Main.java
+C:\Users\Asus\Desktop\TradingBot\src\main\java\com\coinsbot\network\MarketDataService.java
+C:\Users\Asus\Desktop\TradingBot\src\main\java\com\coinsbot\strategy\Candle.java
+C:\Users\Asus\Desktop\TradingBot\src\main\java\com\coinsbot\strategy\DayTradingStrategy.java
+C:\Users\Asus\Desktop\TradingBot\src\main\java\com\coinsbot\strategy\DcaStrategy.java
+C:\Users\Asus\Desktop\TradingBot\src\main\java\com\coinsbot\strategy\MarketStateContext.java
+C:\Users\Asus\Desktop\TradingBot\src\main\java\com\coinsbot\strategy\Signal.java
+C:\Users\Asus\Desktop\TradingBot\src\main\java\com\coinsbot\strategy\TradingStrategy.java

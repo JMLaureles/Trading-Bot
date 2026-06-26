@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0
+             https://maven.apache.org/xsd/maven-4.0.0.xsd">
+
+    <modelVersion>4.0.0</modelVersion>
+
+    <!-- ───────────────────────── Project Coordinates ───────────────────────── -->
+    <groupId>com.coinsbot</groupId>
+    <artifactId>trading-bot</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+    <packaging>jar</packaging>
+
+    <name>CoinsPH Trading Bot</name>
+    <description>
+        An automated trading bot for the Coins.ph exchange using the official
+        coins-java-api SDK, featuring configurable day-trading and DCA strategies.
+    </description>
+
+    <!-- ───────────────────────── Global Properties ──────────────────────────── -->
+    <properties>
+        <java.version>11</java.version>
+        <maven.compiler.source>${java.version}</maven.compiler.source>
+        <maven.compiler.target>${java.version}</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+
+        <!-- Dependency versions -->
+        <coins.sdk.version>main-SNAPSHOT</coins.sdk.version>
+        <gson.version>2.11.0</gson.version>
+        <slf4j.version>2.0.13</slf4j.version>
+        <logback.version>1.5.6</logback.version>
+    </properties>
+
+    <!-- ──────────────────────────── Repositories ────────────────────────────── -->
+    <!--
+        The Coins.ph Java SDK is not published on Maven Central.
+        JitPack resolves it directly from the GitHub repository:
+        https://github.com/coins-docs/coins-java-api
+    -->
+    <repositories>
+        <repository>
+            <id>jitpack.io</id>
+            <url>https://jitpack.io</url>
+        </repository>
+    </repositories>
+
+    <!-- ──────────────────────────── Dependencies ────────────────────────────── -->
+    <dependencies>
+
+        <!-- 1. Coins.ph Official Java SDK (resolved via JitPack from GitHub) -->
+        <dependency>
+            <groupId>com.github.coins-docs</groupId>
+            <artifactId>coins-java-api</artifactId>
+            <version>${coins.sdk.version}</version>
+        </dependency>
+
+        <!-- 2. Google GSON – JSON serialization / deserialization -->
+        <dependency>
+            <groupId>com.google.code.gson</groupId>
+            <artifactId>gson</artifactId>
+            <version>${gson.version}</version>
+        </dependency>
+
+        <!-- 3. SLF4J API + Logback – structured logging -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+            <version>${slf4j.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <version>${logback.version}</version>
+        </dependency>
+
+    </dependencies>
+
+    <!-- ───────────────────────────── Build ──────────────────────────────────── -->
+    <build>
+        <plugins>
+
+            <!-- Compiler plugin – enforce Java 11 -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.13.0</version>
+                <configuration>
+                    <source>${java.version}</source>
+                    <target>${java.version}</target>
+                </configuration>
+            </plugin>
+
+            <!-- Shade plugin – builds a single executable fat-JAR -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.6.0</version>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <createDependencyReducedPom>false</createDependencyReducedPom>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>com.coinsbot.Main</mainClass>
+                                </transformer>
+                            </transformers>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+        </plugins>
+    </build>
+
+</project>
