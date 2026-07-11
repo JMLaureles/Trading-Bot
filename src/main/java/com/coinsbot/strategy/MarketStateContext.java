@@ -6,7 +6,6 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
-import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -212,18 +211,9 @@ public class MarketStateContext {
             }
         }
 
-        if (isSwingHigh) {
-            swingHighs.addLast(candidate.getHigh());
-            if (swingHighs.size() > 50) swingHighs.pollFirst();
-            log.debug("Swing HIGH confirmed at {}", candidate.getHigh());
-        }
-        if (isSwingLow) {
-            swingLows.addLast(candidate.getLow());
-            if (swingLows.size() > 50) swingLows.pollFirst();
-            log.debug("Swing LOW confirmed at {}", candidate.getLow());
-        }
-
-        // ── 4. Detect Market Structure Shift (MSS) ──────────────────────
+        // ── 4. Detect Market Structure Shift (MSS) BEFORE pushing pivots ─
+        //    Evaluate against the EXISTING swing points so the newly
+        //    confirmed pivot does not self-compare against itself.
         // Bullish MSS: candle close breaches the most recent swing high
         // Bearish MSS: candle close breaches the most recent swing low
         if (!swingHighs.isEmpty() && candle.getClose() > swingHighs.peekLast()) {
@@ -256,7 +246,19 @@ public class MarketStateContext {
             }
         }
 
-        // ── 5. Update macro trend bias ──────────────────────────────────
+        // ── 5. NOW push the confirmed swing points ───────────────────────
+        if (isSwingHigh) {
+            swingHighs.addLast(candidate.getHigh());
+            if (swingHighs.size() > 50) swingHighs.pollFirst();
+            log.debug("Swing HIGH confirmed at {}", candidate.getHigh());
+        }
+        if (isSwingLow) {
+            swingLows.addLast(candidate.getLow());
+            if (swingLows.size() > 50) swingLows.pollFirst();
+            log.debug("Swing LOW confirmed at {}", candidate.getLow());
+        }
+
+        // ── 6. Update macro trend bias ──────────────────────────────────
         updateMacroTrendBias();
     }
 
@@ -268,23 +270,21 @@ public class MarketStateContext {
     private void mitigateZones(Candle candle) {
         double closePrice = candle.getClose();
 
-        Iterator<PriceZone> demandIt = demandZones.iterator();
-        while (demandIt.hasNext()) {
-            PriceZone dz = demandIt.next();
+        demandZones.removeIf(dz -> {
             if (closePrice < dz.low) {
                 log.info("DEMAND ZONE MITIGATED (price {} < zone low {}) → {}", closePrice, dz.low, dz);
-                demandIt.remove();
+                return true;
             }
-        }
+            return false;
+        });
 
-        Iterator<PriceZone> supplyIt = supplyZones.iterator();
-        while (supplyIt.hasNext()) {
-            PriceZone sz = supplyIt.next();
+        supplyZones.removeIf(sz -> {
             if (closePrice > sz.high) {
                 log.info("SUPPLY ZONE MITIGATED (price {} > zone high {}) → {}", closePrice, sz.high, sz);
-                supplyIt.remove();
+                return true;
             }
-        }
+            return false;
+        });
     }
 
     /**
@@ -412,6 +412,16 @@ public class MarketStateContext {
     public synchronized void onOrderBookSnapshot(double[] bidPrices, double[] bidQtys,
                                                   double[] askPrices, double[] askQtys,
                                                   double tradeVolume) {
+        // ── 0. Guard: skip entirely if either side of the book is empty ──
+        //    On thin pairs like BCHPHP the exchange can return an empty
+        //    bid or ask array during extreme illiquidity windows.
+        if (bidPrices.length == 0 || askPrices.length == 0
+                || bidQtys.length == 0 || askQtys.length == 0) {
+            log.warn("Order book snapshot has empty side(s) — skipping OFI. "
+                    + "bids={} asks={}", bidPrices.length, askPrices.length);
+            return;
+        }
+
         // ── 1. Update volume SMA ─────────────────────────────────────────
         updateVolumeSma(tradeVolume);
 
@@ -421,8 +431,7 @@ public class MarketStateContext {
             prevBidQtys   = bidQtys.clone();
             prevAskPrices = askPrices.clone();
             prevAskQtys   = askQtys.clone();
-            prevAbsorptionPrice = (bidPrices.length > 0 && askPrices.length > 0)
-                    ? (bidPrices[0] + askPrices[0]) / 2.0 : Double.NaN;
+            prevAbsorptionPrice = (bidPrices[0] + askPrices[0]) / 2.0;
             return;
         }
 
@@ -476,8 +485,11 @@ public class MarketStateContext {
         }
 
         // ── 5. Passive absorption detection ──────────────────────────────
+        //    Pass totalBidDelta: aggressive market SELLING consumes bids
+        //    (bidDelta < 0), so absorption = heavy bid consumption with
+        //    stable price = structural floor absorbing sell pressure.
         double midPrice = (bidPrices[0] + askPrices[0]) / 2.0;
-        updateAbsorptionState(midPrice, tradeVolume, totalAskDelta);
+        updateAbsorptionState(midPrice, tradeVolume, totalBidDelta);
 
         // ── 6. Cache current snapshot as previous for next tick ──────────
         prevBidPrices = bidPrices.clone();
@@ -514,11 +526,13 @@ public class MarketStateContext {
      *   <li>Price moved less than {@value ABSORPTION_PRICE_MOVE_MAX_PCT}% down.</li>
      *   <li>Trade volume exceeds {@value ABSORPTION_VOLUME_MIN_MULTIPLE}x the
      *       20-period volume SMA.</li>
-     *   <li>Net ask delta is heavily negative (asks being consumed = aggressive
-     *       market sells hitting bids).</li>
+     *   <li>Net bid delta is heavily negative (bids being consumed = aggressive
+     *       market sellers hitting resting bids). This is the correct
+     *       interpretation: when bidDelta &lt; 0, resting bid liquidity
+     *       is being eaten by incoming market sell orders.</li>
      * </ul>
      */
-    private void updateAbsorptionState(double currentMidPrice, double tradeVolume, double askDelta) {
+    private void updateAbsorptionState(double currentMidPrice, double tradeVolume, double bidDelta) {
         if (Double.isNaN(prevAbsorptionPrice) || volumeSma <= 0.0) {
             prevAbsorptionPrice = currentMidPrice;
             return;
@@ -529,7 +543,7 @@ public class MarketStateContext {
 
         boolean priceStable     = priceMovePct < ABSORPTION_PRICE_MOVE_MAX_PCT;
         boolean highVolume      = tradeVolume > volumeSma * ABSORPTION_VOLUME_MIN_MULTIPLE;
-        boolean aggressiveSells = askDelta < 0; // asks being consumed = market sells
+        boolean aggressiveSells = bidDelta < 0; // bids being consumed = market sells
 
         if (priceStable && highVolume && aggressiveSells) {
             consecutiveAbsorptionTicks++;

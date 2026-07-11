@@ -1,5 +1,6 @@
 package com.coinsbot;
 
+import com.coins.api.model.NewOrderResponse;
 import com.coinsbot.config.BotConfig;
 import com.coinsbot.execution.SimulationTracker;
 import com.coinsbot.execution.TradeExecutor;
@@ -181,6 +182,111 @@ public class Main {
         // ── Stateful Position Tracking for LIVE mode ──────────────────────
         boolean liveInPosition = false;
         double liveEntryPrice = 0.0;
+        String livePositionQty = null; // actual held qty (adjusted on partial fills)
+
+        // Flag: if crash recovery detects a surviving position, this is set
+        // to true so the first tick of the live loop can anchor the entry
+        // price to the current midPrice (since the historical entry price
+        // is lost on crash).
+        boolean needsEntryPriceFromFirstTick = false;
+
+        // ══════════════════════════════════════════════════════════════════
+        // STARTUP RECONCILIATION (LIVE mode only)
+        // Queries the exchange API to rebuild position state from the
+        // actual ledger, making the bot resilient against blackouts,
+        // server crashes, and manual restarts.
+        // ══════════════════════════════════════════════════════════════════
+        if (!config.isDryRun()) {
+            log.info("╔══════════════════════════════════════╗");
+            log.info("║   LIVE MODE — Starting Reconciliation ║");
+            log.info("╚══════════════════════════════════════╝");
+
+            // Step 1: Cancel ALL orphaned open orders from any previous
+            //         session. These could fill at stale prices if left
+            //         unmanaged on the exchange order book.
+            try {
+                int cancelled = executor.cancelAllOpenOrders(symbol);
+                if (cancelled > 0) {
+                    log.warn("[RECONCILE] Cleared {} orphaned orders — "
+                            + "order book is now clean.", cancelled);
+                }
+            } catch (Exception e) {
+                log.error("[RECONCILE] Failed to clear orphaned orders: {}",
+                        e.getMessage());
+            }
+
+            // Step 2: Query the exchange for the base asset balance.
+            //         Extract the crypto ticker from the trading pair
+            //         (e.g. "BCH" from "BCHPHP", "BTC" from "BTCPHP").
+            String cryptoAsset = symbol.replace("PHP", "")
+                    .replace("USDT", "").replace("BUSD", "");
+            double dustThreshold = parseDouble("DUST_THRESHOLD", 0.0001);
+
+            try {
+                double fetchedBalance = executor.getAssetBalance(cryptoAsset);
+
+                if (fetchedBalance > dustThreshold) {
+                    // CRASH RECOVERY: The bot has detected a surviving
+                    // position from a previous session. Reconstruct
+                    // local state from the exchange's actual ledger.
+                    liveInPosition = true;
+                    livePositionQty = String.format(
+                            java.util.Locale.US, "%.4f", fetchedBalance);
+                    needsEntryPriceFromFirstTick = true;
+
+                    log.warn("╔══════════════════════════════════════════════╗");
+                    log.warn("║       CRASH RECOVERY DETECTED                ║");
+                    log.warn("╚══════════════════════════════════════════════╝");
+                    log.warn("[RECONCILE] Reconstructed position size: "
+                            + "{} {}.", livePositionQty, cryptoAsset);
+                    log.warn("[RECONCILE] Re-attaching safety exits using "
+                            + "current market price as fallback baseline.");
+                    log.warn("[RECONCILE] Entry price will be set to the "
+                            + "first tick's midPrice on loop start.");
+                } else {
+                    // Bot crashed while flat — no position to recover.
+                    liveInPosition = false;
+                    liveEntryPrice = 0.0;
+                    livePositionQty = null;
+                    log.info("[RECONCILE] {} balance={} (below dust "
+                            + "threshold {}). Bot was flat — starting "
+                            + "clean.", cryptoAsset, fetchedBalance,
+                            dustThreshold);
+                }
+            } catch (Exception e) {
+                log.error("[RECONCILE] Failed to query {} balance: {}. "
+                        + "Assuming flat position.", cryptoAsset,
+                        e.getMessage());
+                liveInPosition = false;
+                liveEntryPrice = 0.0;
+                livePositionQty = null;
+            }
+
+            log.info("[RECONCILE] Startup reconciliation complete. "
+                    + "inPosition={} qty={} entryPrice={}",
+                    liveInPosition, livePositionQty, liveEntryPrice);
+        }
+
+        // ── Order Book consumed-volume tracking for Fix 3 ─────────────────
+        // Tracks previous best bid/ask resting depth to compute consumed
+        // liquidity delta (proxy for actual trade execution volume).
+        double prevBestBidQty = Double.NaN;
+        double prevBestAskQty = Double.NaN;
+
+        // ── Cached best bid/ask prices for LIMIT_MAKER order placement ────
+        double lastBestBid = Double.NaN;
+        double lastBestAsk = Double.NaN;
+
+        // ── Active LIMIT_MAKER Order Tracking ─────────────────────────────
+        // Tracks the currently open limit order so we can cancel it if the
+        // market moves away and the order fails to fill within the timeout.
+        Long   openOrderId              = null;
+        long   orderPlacedTimestampMs   = 0L;
+        String pendingOrderSide         = null;   // "BUY" or "SELL"
+        String pendingOrderQty          = null;   // quantity string for the pending order
+
+        long orderTimeoutMs = parseLong("ORDER_TIMEOUT_MS", 15_000L);
+        log.info("LIMIT_MAKER order timeout: {} ms", orderTimeoutMs);
 
         // ══════════════════════════════════════════════════════════════════
         // MAIN POLLING LOOP
@@ -188,23 +294,183 @@ public class Main {
 
         while (!Thread.currentThread().isInterrupted()) {
             try {
+                // ── 0. Active Order Timeout / Cancel-and-Chase Check ─────────
+                // Before doing anything else, check if we have a pending
+                // LIMIT_MAKER order that has exceeded its fill timeout.
+                // If so, cancel it to release locked capital and allow the
+                // bot to re-evaluate the market on this tick.
+                if (openOrderId != null) {
+                    long elapsed = System.currentTimeMillis()
+                            - orderPlacedTimestampMs;
+                    if (elapsed >= orderTimeoutMs) {
+                        log.warn("[TIMEOUT] orderId={} side={} aged {} ms "
+                                        + "(threshold={} ms) — cancelling.",
+                                openOrderId, pendingOrderSide, elapsed,
+                                orderTimeoutMs);
+
+                        com.coins.api.model.CancelOrderResponse cancelResp =
+                                executor.cancelOrder(openOrderId);
+
+                        if (cancelResp != null) {
+                            // Cancel confirmed — check for partial fills
+                            java.math.BigDecimal executedQty =
+                                    cancelResp.getExecutedQty();
+                            boolean partialFill = executedQty != null
+                                    && executedQty.compareTo(
+                                            java.math.BigDecimal.ZERO) > 0;
+
+                            if (partialFill) {
+                                double filledQty = executedQty.doubleValue();
+                                log.warn("[TIMEOUT] Partial fill: {} of {} "
+                                        + "filled before cancel.",
+                                        filledQty, pendingOrderQty);
+
+                                if ("BUY".equals(pendingOrderSide)) {
+                                    // Partial BUY: we now hold the filled
+                                    // fraction. Keep position open with
+                                    // the partial quantity.
+                                    liveInPosition = true;
+                                    // liveEntryPrice was set at placement
+                                    livePositionQty = String.format(
+                                            java.util.Locale.US, "%.4f",
+                                            filledQty);
+                                    log.info("[TIMEOUT] Partial BUY fill — "
+                                            + "holding {} units at entry={}",
+                                            livePositionQty, liveEntryPrice);
+                                } else if ("SELL".equals(pendingOrderSide)) {
+                                    // Partial SELL: we sold some but still
+                                    // hold the remainder.
+                                    double origQty = Double.parseDouble(
+                                            pendingOrderQty);
+                                    double remainingQty =
+                                            origQty - filledQty;
+                                    if (remainingQty > 0.0001) {
+                                        liveInPosition = true;
+                                        livePositionQty = String.format(
+                                                java.util.Locale.US,
+                                                "%.4f", remainingQty);
+                                        log.info("[TIMEOUT] Partial SELL "
+                                                + "fill — still holding {} "
+                                                + "units.",
+                                                livePositionQty);
+                                    } else {
+                                        liveInPosition = false;
+                                        liveEntryPrice = 0.0;
+                                        livePositionQty = null;
+                                        log.info("[TIMEOUT] Partial SELL "
+                                                + "effectively closed "
+                                                + "position.");
+                                    }
+                                }
+                            } else {
+                                // No fill at all — clean revert
+                                log.info("[TIMEOUT] orderId={} cancelled. "
+                                        + "No fill — capital released.",
+                                        openOrderId);
+
+                                if ("BUY".equals(pendingOrderSide)
+                                        && liveInPosition) {
+                                    liveInPosition = false;
+                                    liveEntryPrice = 0.0;
+                                    livePositionQty = null;
+                                    log.info("[TIMEOUT] Reverted BUY "
+                                            + "position flag.");
+                                }
+                                if ("SELL".equals(pendingOrderSide)
+                                        && !liveInPosition) {
+                                    liveInPosition = true;
+                                    // liveEntryPrice and livePositionQty
+                                    // stay at their previous values
+                                    log.info("[TIMEOUT] Reverted SELL "
+                                            + "position flag — still "
+                                            + "holding.");
+                                }
+                            }
+                        } else {
+                            // Cancel failed — order may have filled in the
+                            // meantime. Keep position state as-is.
+                            log.info("[TIMEOUT] Cancel failed for orderId={}"
+                                    + " — order may have filled. Keeping "
+                                    + "position state as-is.", openOrderId);
+                        }
+
+                        // Clear tracking regardless
+                        openOrderId            = null;
+                        orderPlacedTimestampMs  = 0L;
+                        pendingOrderSide       = null;
+                        pendingOrderQty        = null;
+
+                    } else {
+                        // Order is still within the timeout window — skip
+                        // strategy evaluation to avoid stacking orders.
+                        log.debug("[PENDING] orderId={} side={} waiting "
+                                        + "({}/{} ms elapsed)",
+                                openOrderId, pendingOrderSide, elapsed,
+                                orderTimeoutMs);
+                        Thread.sleep(pollIntervalMs);
+                        continue;
+                    }
+                }
+
                 // ── 1a. Fetch current price (1 API call) ────────────────────
                 double price = marketData.getCurrentPrice(symbol);
                 log.info("[ {} ] Current price: {}", symbol, price);
 
+                // ── 1a½. Fallback entry price anchor (crash recovery) ────
+                // If startup reconciliation detected a surviving position,
+                // we don't know the historical entry price. Use the first
+                // live market price as the SL/TP anchor point.
+                if (needsEntryPriceFromFirstTick && liveInPosition) {
+                    liveEntryPrice = price;
+                    needsEntryPriceFromFirstTick = false;
+                    log.warn("[RECONCILE] Anchored fallback entry price to "
+                            + "current market price: {}. SL/TP safety "
+                            + "exits are now active.", liveEntryPrice);
+                }
+
                 // ── 1b. Feed order book snapshot to OFI analyzer (1 API call)
+                //        Also cache best bid/ask for LIMIT_MAKER placement
+                //        and compute consumed-liquidity tickVolume proxy.
                 if (marketContext != null) {
                     MarketDataService.OrderBookSnapshot obs =
                             marketData.getOrderBookArrays(symbol, ofiDepthLimit);
-                    if (obs != null) {
+                    if (obs != null
+                            && obs.bidPrices.length > 0
+                            && obs.askPrices.length > 0
+                            && obs.bidQtys.length > 0
+                            && obs.askQtys.length > 0) {
+                        // Cache best bid/ask prices for LIMIT_MAKER orders
+                        lastBestBid = obs.bidPrices[0];
+                        lastBestAsk = obs.askPrices[0];
+
+                        // Compute tickVolume as consumed liquidity delta:
+                        // The decrease in resting depth at the best bid/ask
+                        // between successive snapshots proxies actual trade
+                        // execution volume eating into the order book.
+                        double currentBestBidQty = obs.bidQtys[0];
+                        double currentBestAskQty = obs.askQtys[0];
+
                         double tickVolume = 0.0;
-                        if (obs.bidQtys.length > 0) tickVolume += obs.bidQtys[0];
-                        if (obs.askQtys.length > 0) tickVolume += obs.askQtys[0];
+                        if (!Double.isNaN(prevBestBidQty)
+                                && !Double.isNaN(prevBestAskQty)) {
+                            double bidConsumed = Math.max(0.0,
+                                    prevBestBidQty - currentBestBidQty);
+                            double askConsumed = Math.max(0.0,
+                                    prevBestAskQty - currentBestAskQty);
+                            tickVolume = bidConsumed + askConsumed;
+                        }
+
+                        prevBestBidQty = currentBestBidQty;
+                        prevBestAskQty = currentBestAskQty;
 
                         marketContext.onOrderBookSnapshot(
                                 obs.bidPrices, obs.bidQtys,
                                 obs.askPrices, obs.askQtys,
                                 tickVolume);
+                    } else if (obs != null) {
+                        log.warn("Order book empty on one side — skipping "
+                                + "OFI. bids={} asks={}",
+                                obs.bidPrices.length, obs.askPrices.length);
                     }
                 }
 
@@ -243,7 +509,7 @@ public class Main {
 
                         double baseCapital;
                         if (config.isDryRun()) {
-                            baseCapital = config.getStartingCapital();
+                            baseCapital = simulator.getCapital();
                         } else {
                             baseCapital = executor.getAvailableBalance("PHP");
                             if (baseCapital <= 0.0) {
@@ -276,9 +542,18 @@ public class Main {
                             && price <= liveEntryPrice * (1.0 - stopLossPct / 100.0)) {
                         log.warn("[SAFETY] STOP LOSS | Entry={} Price={} Loss=-{}%",
                                 liveEntryPrice, price, stopLossPct);
-                        executor.placeMarketSell(symbol, resolvedQtyStr);
+                        // CRITICAL: Use MARKET order for stop loss to
+                        // guarantee instant execution. Accepting taker
+                        // fees + slippage is strictly preferable to the
+                        // catastrophic risk of chasing a crash with
+                        // unfilled LIMIT_MAKER orders.
+                        String slQty = (livePositionQty != null)
+                                ? livePositionQty : resolvedQtyStr;
+                        executor.placeMarketSell(symbol, slQty);
+                        // MARKET fills instantly — no order tracking needed
                         liveInPosition = false;
                         liveEntryPrice = 0.0;
+                        livePositionQty = null;
                         Thread.sleep(pollIntervalMs);
                         continue;
                     }
@@ -286,9 +561,22 @@ public class Main {
                             && price >= liveEntryPrice * (1.0 + takeProfitPct / 100.0)) {
                         log.info("[SAFETY] TAKE PROFIT | Entry={} Price={} Profit=+{}%",
                                 liveEntryPrice, price, takeProfitPct);
-                        executor.placeMarketSell(symbol, resolvedQtyStr);
+                        // Take Profit uses LIMIT_MAKER to capture maker
+                        // fee benefits — no urgency, can wait for fill.
+                        double sellPrice = !Double.isNaN(lastBestAsk)
+                                ? lastBestAsk : price;
+                        String tpQty = (livePositionQty != null)
+                                ? livePositionQty : resolvedQtyStr;
+                        NewOrderResponse tpResp =
+                                executor.placeLimitMakerSell(symbol,
+                                        tpQty, sellPrice);
+                        openOrderId           = tpResp.getOrderId();
+                        orderPlacedTimestampMs = System.currentTimeMillis();
+                        pendingOrderSide      = "SELL";
+                        pendingOrderQty       = tpQty;
                         liveInPosition = false;
                         liveEntryPrice = 0.0;
+                        livePositionQty = null;
                         Thread.sleep(pollIntervalMs);
                         continue;
                     }
@@ -321,18 +609,42 @@ public class Main {
                                 if (liveInPosition) {
                                     log.debug("BUY ignored — already in position.");
                                 } else {
-                                    executor.placeMarketBuy(symbol, resolvedQtyStr);
+                                    double buyLimitPrice =
+                                            !Double.isNaN(lastBestBid)
+                                                    ? lastBestBid : fillPrice;
+                                    NewOrderResponse buyResp =
+                                            executor.placeLimitMakerBuy(
+                                                    symbol, resolvedQtyStr,
+                                                    buyLimitPrice);
+                                    openOrderId           = buyResp.getOrderId();
+                                    orderPlacedTimestampMs = System.currentTimeMillis();
+                                    pendingOrderSide      = "BUY";
+                                    pendingOrderQty       = resolvedQtyStr;
                                     liveInPosition = true;
-                                    liveEntryPrice = fillPrice;
+                                    liveEntryPrice = buyLimitPrice;
+                                    livePositionQty = resolvedQtyStr;
                                 }
                                 break;
                             case SELL:
                                 if (!liveInPosition) {
                                     log.debug("SELL ignored — no position to close.");
                                 } else {
-                                    executor.placeMarketSell(symbol, resolvedQtyStr);
+                                    double sellLimitPrice =
+                                            !Double.isNaN(lastBestAsk)
+                                                    ? lastBestAsk : fillPrice;
+                                    String sellQty = (livePositionQty != null)
+                                            ? livePositionQty : resolvedQtyStr;
+                                    NewOrderResponse sellResp =
+                                            executor.placeLimitMakerSell(
+                                                    symbol, sellQty,
+                                                    sellLimitPrice);
+                                    openOrderId           = sellResp.getOrderId();
+                                    orderPlacedTimestampMs = System.currentTimeMillis();
+                                    pendingOrderSide      = "SELL";
+                                    pendingOrderQty       = sellQty;
                                     liveInPosition = false;
                                     liveEntryPrice = 0.0;
+                                    livePositionQty = null;
                                 }
                                 break;
                             default:

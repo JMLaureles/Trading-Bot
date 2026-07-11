@@ -51,11 +51,13 @@ public class SimulationTracker {
     // ── Configurable parameters ───────────────────────────────────────────────
 
     /**
-     * Standard Coins.ph Pro taker fee (0.10 %).
+     * Standard Coins.ph Pro maker fee (0.05 %).
      * Applied on BOTH the buy leg and the sell leg of each round trip.
+     * LIMIT_MAKER orders guarantee maker-only execution, qualifying
+     * for the cheaper maker rate instead of the 0.10 % taker rate.
      * Override via {@link SimulationTracker#SimulationTracker(double, double)}.
      */
-    public static final double DEFAULT_TAKER_FEE_PCT = 0.10;
+    public static final double DEFAULT_MAKER_FEE_PCT = 0.05;
 
     /** Print a full metrics report every N closed trades. */
     private static final int REPORT_EVERY_N_TRADES = 10;
@@ -81,35 +83,35 @@ public class SimulationTracker {
 
     // ── Config ────────────────────────────────────────────────────────────────
 
-    private final double takerFeePct; // fee fraction (e.g. 0.001 for 0.10 %)
+    private final double makerFeePct; // fee fraction (e.g. 0.0005 for 0.05 %)
     private final double startingCapital;
 
     // ── Constructors ─────────────────────────────────────────────────────────
 
     /**
-     * Creates a SimulationTracker with the default 0.10 % taker fee.
+     * Creates a SimulationTracker with the default 0.05 % maker fee.
      *
      * @param startingCapital initial simulated portfolio value in PHP.
      */
     public SimulationTracker(double startingCapital) {
-        this(startingCapital, DEFAULT_TAKER_FEE_PCT);
+        this(startingCapital, DEFAULT_MAKER_FEE_PCT);
     }
 
     /**
-     * Creates a SimulationTracker with a custom taker fee.
+     * Creates a SimulationTracker with a custom maker fee.
      *
      * @param startingCapital initial simulated portfolio value in PHP.
-     * @param takerFeePct     fee percentage per fill, e.g. {@code 0.10} for 0.10 %.
+     * @param makerFeePct     fee percentage per fill, e.g. {@code 0.05} for 0.05 %.
      */
-    public SimulationTracker(double startingCapital, double takerFeePct) {
+    public SimulationTracker(double startingCapital, double makerFeePct) {
         this.startingCapital = startingCapital;
         this.capital         = startingCapital;
         this.peakCapital     = startingCapital;
-        this.takerFeePct     = takerFeePct / 100.0; // convert to fraction
+        this.makerFeePct     = makerFeePct / 100.0; // convert to fraction
         this.inPosition      = false;
 
-        log.info("SimulationTracker ready | capital={} PHP takerFee={}%",
-                startingCapital, takerFeePct);
+        log.info("SimulationTracker ready | capital={} PHP makerFee={}%",
+                startingCapital, makerFeePct);
     }
 
     /**
@@ -174,8 +176,8 @@ public class SimulationTracker {
 
         double qty = parseQty(quantity);
 
-        // Apply taker fee: we pay slightly more per unit on entry
-        double effectiveBuyPrice = price * (1.0 + takerFeePct);
+        // Apply maker fee: we pay slightly more per unit on entry
+        double effectiveBuyPrice = price * (1.0 + makerFeePct);
         double cost              = effectiveBuyPrice * qty;
 
         if (cost > capital) {
@@ -203,8 +205,8 @@ public class SimulationTracker {
 
         double qty = positionQty; // always close full position
 
-        // Apply taker fee: we receive slightly less per unit on exit
-        double effectiveSellPrice = price * (1.0 - takerFeePct);
+        // Apply maker fee: we receive slightly less per unit on exit
+        double effectiveSellPrice = price * (1.0 - makerFeePct);
         double proceeds           = effectiveSellPrice * qty;
         double entryCost          = entryPrice * qty;
         double tradePnl           = proceeds - entryCost;
@@ -297,8 +299,8 @@ public class SimulationTracker {
                 String.format("%+7.2f", returnPct));
         log.info("│  Max Drawdown : {}%                             │",
                 String.format("%7.2f", maxDrawdownPct));
-        log.info("│  Taker Fee    : {}%  (applied per leg)          │",
-                String.format("%.2f", takerFeePct * 100.0));
+        log.info("│  Maker Fee    : {}%  (applied per leg)          │",
+                String.format("%.2f", makerFeePct * 100.0));
         log.info("└─────────────────────────────────────────────────┘");
     }
 

@@ -1,11 +1,15 @@
 com\coinsbot\execution\SimulationTracker.class
+com\coinsbot\network\MarketDataService$OrderBookSnapshot.class
+com\coinsbot\strategy\Candle.class
 com\coinsbot\Main$1.class
 com\coinsbot\Main.class
 com\coinsbot\strategy\TradingStrategy.class
 com\coinsbot\network\MarketDataService.class
 com\coinsbot\execution\TradeExecutor.class
+com\coinsbot\strategy\MarketStateContext$PriceZone.class
 com\coinsbot\strategy\Signal.class
 com\coinsbot\strategy\DayTradingStrategy.class
 com\coinsbot\config\BotConfig.class
+com\coinsbot\strategy\MarketStateContext.class
 com\coinsbot\strategy\DcaStrategy.class
 com\coinsbot\execution\SimulationTracker$1.class
